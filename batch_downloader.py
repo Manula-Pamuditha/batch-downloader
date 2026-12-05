@@ -362,6 +362,7 @@ class ProgressTracker:
                   f"{format_size(total_speed)}/s  elapsed {format_eta(elapsed)}")
         lines.insert(0, header)
         lines.insert(1, "  " + "-" * min(cols - 2, 78))
+        lines.append("  Press Ctrl+C to stop (partial downloads resume next run)")
 
         lines = [ln if len(ln) <= cols else ln[: cols - 3] + "..." for ln in lines]
         out = ""
@@ -533,6 +534,7 @@ def run_downloads(args: argparse.Namespace) -> int:
 
     args.output.mkdir(parents=True, exist_ok=True)
     print(f"\nDownloading {len(urls)} URL(s) to '{args.output.resolve()}' ({args.workers} workers)...\n")
+    print("Press Ctrl+C to stop. Partial downloads resume next run.\n")
 
     tracker = ProgressTracker(len(urls))
     counts = {"OK": 0, "SKIP": 0, "FAIL": 0}
