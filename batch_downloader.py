@@ -369,14 +369,15 @@ def _download_with_cffi(
     if tracker:
         tracker.start_item(url, suggested_name, part_path, None, initial_bytes)
     try:
-        with cffi_requests.get(
+        resp = cffi_requests.get(
             direct_url,
             headers=headers,
             timeout=timeout,
             impersonate="chrome",
             stream=True,
             allow_redirects=True,
-        ) as resp:
+        )
+        try:
             status_code = resp.status_code
             if status_code == 416 and part_path.exists():
                 part_path.unlink()
@@ -427,6 +428,8 @@ def _download_with_cffi(
             os.replace(part_path, dest_path)
             size = dest_path.stat().st_size
             return ("OK", f"{final_name} ({format_size(size)})")
+        finally:
+            resp.close()
     finally:
         if tracker:
             tracker.end_item(url)
