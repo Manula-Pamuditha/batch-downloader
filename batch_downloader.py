@@ -26,6 +26,7 @@ USER_AGENT = (
     "Chrome/131.0.0.0 Safari/537.36"
 )
 INVALID_WIN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+CURL_BIN = shutil.which("curl.exe") or shutil.which("curl")
 FUCKINGFAST_RE = re.compile(
     r"^https?://(?:www\.)?fuckingfast\.co/(?:f/)?([A-Za-z0-9]+)(?:/go)?(?:#.*)?$"
 )
@@ -337,7 +338,7 @@ def resolve_fuckingfast_url(url: str, timeout: int, cookie: str | None = None) -
         )
 
     cmd = [
-        "curl.exe",
+        CURL_BIN or "curl",
         "-sS",
         "-i",
         "-X",
@@ -511,7 +512,7 @@ def download_one(
 
             try:
                 cmd = [
-                    "curl.exe",
+                    CURL_BIN or "curl",
                     "-sS",
                     "-L",
                     "-C",
@@ -613,6 +614,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.retries < 1:
         print("Error: --retries must be >= 1", file=sys.stderr)
         return 2
+
+    if cffi_requests is None and CURL_BIN is None:
+        print(
+            "Error: neither 'curl_cffi' nor 'curl' was found. Install curl or run: pip install curl_cffi",
+            file=sys.stderr,
+        )
+        return 1
 
     if not args.input.exists():
         print(f"Error: input file not found: {args.input}", file=sys.stderr)
