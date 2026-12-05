@@ -174,6 +174,9 @@ class ProgressTracker:
     def __init__(self, total_files: int) -> None:
         self.total_files = total_files
         self.done_files = 0
+        self.failed_files = 0
+        self.completed_bytes = 0
+        self.known_done_files = 0
         self._lock = threading.Lock()
         self._active: dict[str, dict] = {}
         self._last_len = 0
@@ -200,9 +203,16 @@ class ProgressTracker:
         with self._lock:
             self._active.pop(key, None)
 
-    def mark_done(self) -> None:
+    def add_completed(self, size_bytes: int) -> None:
+        with self._lock:
+            self.completed_bytes += max(0, size_bytes)
+            self.known_done_files += 1
+
+    def mark_done(self, failed: bool = False) -> None:
         with self._lock:
             self.done_files += 1
+            if failed:
+                self.failed_files += 1
 
     def clear_line(self) -> None:
         if self._last_len > 0 and sys.stdout.isatty():
@@ -216,12 +226,15 @@ class ProgressTracker:
         with self._lock:
             done = self.done_files
             total = self.total_files
+            failed = self.failed_files
+            completed_bytes = self.completed_bytes
+            known_done_files = self.known_done_files
             active_items = list(self._active.values())
 
         now = time.monotonic()
-        total_dl = 0
-        total_expected = 0
-        has_all_totals = bool(active_items)
+        active_dl = 0
+        active_expected = 0
+        active_known_count = 0
         total_speed = 0.0
         parts_summary: list[str] = []
 
@@ -236,31 +249,39 @@ class ProgressTracker:
             elapsed = max(now - item["start"], 0.1)
             speed = max(cur_bytes - item["initial"], 0) / elapsed
             total_speed += speed
-            total_dl += cur_bytes
+            active_dl += cur_bytes
 
             short_name = item["name"]
             if len(short_name) > 18:
                 short_name = "..." + short_name[-15:]
 
             if exp_bytes and exp_bytes > 0:
-                total_expected += exp_bytes
+                active_expected += exp_bytes
+                active_known_count += 1
                 pct = min(100.0, (cur_bytes / exp_bytes) * 100.0)
                 parts_summary.append(f"{short_name} {pct:.0f}%")
             else:
-                has_all_totals = False
                 parts_summary.append(f"{short_name} {format_size(cur_bytes)}")
 
+        overall_dl = completed_bytes + active_dl
+        known_total_bytes = completed_bytes + active_expected
+        known_count = known_done_files + active_known_count
+        remaining_unknown = max(0, total - failed - known_count)
+
         bar_width = 18
-        if has_all_totals and total_expected > 0:
-            frac = min(1.0, total_dl / total_expected)
+        if known_count > 0 and known_total_bytes > 0:
+            avg_size = known_total_bytes / known_count
+            est_total = known_total_bytes + int(remaining_unknown * avg_size)
+            frac = min(1.0, overall_dl / max(est_total, 1))
             filled = int(bar_width * frac)
             bar = "#" * filled + "-" * (bar_width - filled)
-            pct_str = f"{frac * 100:5.1f}% ({format_size(total_dl)}/{format_size(total_expected)})"
+            prefix = "~" if remaining_unknown > 0 else ""
+            pct_str = f"{frac * 100:5.1f}% ({format_size(overall_dl)}/{prefix}{format_size(est_total)})"
         else:
             frac = done / max(total, 1)
             filled = int(bar_width * frac)
             bar = "#" * filled + "-" * (bar_width - filled)
-            pct_str = f"{format_size(total_dl)} active"
+            pct_str = f"{format_size(overall_dl)} active"
 
         speed_str = f"{format_size(int(total_speed))}/s"
         active_str = " | ".join(parts_summary[:3])
@@ -417,6 +438,8 @@ def _download_with_cffi(
             if dest_path.exists() and not overwrite:
                 if part_path.exists():
                     part_path.unlink()
+                if tracker:
+                    tracker.add_completed(dest_path.stat().st_size)
                 return ("SKIP", f"{final_name} (already exists)")
 
             mode = "ab" if status_code == 206 and initial_bytes > 0 else "wb"
@@ -427,6 +450,8 @@ def _download_with_cffi(
 
             os.replace(part_path, dest_path)
             size = dest_path.stat().st_size
+            if tracker:
+                tracker.add_completed(size)
             return ("OK", f"{final_name} ({format_size(size)})")
         finally:
             resp.close()
@@ -449,6 +474,8 @@ def download_one(
     suggested_name = filename_from_url(url)
     existing_dest = output_dir / suggested_name
     if suggested_name != "downloaded_file" and existing_dest.exists() and not overwrite:
+        if tracker:
+            tracker.add_completed(existing_dest.stat().st_size)
         return ("SKIP", f"{suggested_name} (already exists)")
 
     is_ff = bool(FUCKINGFAST_RE.match(url))
@@ -552,10 +579,14 @@ def download_one(
                 if dest_path.exists() and not overwrite:
                     if part_path.exists():
                         part_path.unlink()
+                    if tracker:
+                        tracker.add_completed(dest_path.stat().st_size)
                     return ("SKIP", f"{final_name} (already exists)")
 
                 os.replace(part_path, dest_path)
                 size = dest_path.stat().st_size
+                if tracker:
+                    tracker.add_completed(size)
                 return ("OK", f"{final_name} ({format_size(size)})")
             finally:
                 if tracker:
@@ -621,7 +652,7 @@ def main(argv: list[str] | None = None) -> int:
                 for fut in done_set:
                     status, detail = fut.result()
                     counts[status] += 1
-                    tracker.mark_done()
+                    tracker.mark_done(failed=(status == "FAIL"))
                     print(f"[{status}] {detail}")
             if pending:
                 tracker.render()
