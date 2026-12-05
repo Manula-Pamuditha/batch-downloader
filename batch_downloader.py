@@ -15,6 +15,11 @@ import threading
 import time
 from urllib.parse import unquote, urlparse
 
+try:
+    from curl_cffi import requests as cffi_requests
+except ImportError:
+    cffi_requests = None
+
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -261,14 +266,27 @@ class ProgressTracker:
             os.system("")  # enables ANSI escape handling in Windows 10+ consoles
 
 
-    def start_item(self, key: str, name: str, part: Path, hdr: Path, initial: int) -> None:
+    def start_item(self, key: str, name: str, part: Path, hdr: Path | None, initial: int) -> None:
         now = time.monotonic()
         with self._lock:
             self._active[key] = {
-                "name": name, "part": part, "hdr": hdr, "initial": initial,
-                "start": now, "total": None,
-                "last_t": now, "last_b": initial, "speed": 0.0,
+                "name": name,
+                "part": part,
+                "hdr": hdr,
+                "initial": initial,
+                "start": now,
+                "total": None,
+                "last_t": now,
+                "last_b": initial,
+                "speed": 0.0,
             }
+
+    def set_total(self, key: str, total: int | None) -> None:
+        if total is None:
+            return
+        with self._lock:
+            if key in self._active:
+                self._active[key]["total"] = total
 
     def end_item(self, key: str) -> None:
         with self._lock:
@@ -328,7 +346,7 @@ class ProgressTracker:
                 cur = it["part"].stat().st_size
             except OSError:
                 cur = it["initial"]
-            if it["total"] is None:
+            if it["total"] is None and it["hdr"] is not None:
                 it["total"] = parse_total_bytes(it["hdr"], it["initial"])
             dt = now - it["last_t"]
             if dt >= 0.5:
@@ -373,8 +391,7 @@ class ProgressTracker:
         sys.stdout.flush()
         self._last_lines = len(lines)
 
-# Downloading
-def resolve_fuckingfast_url(url: str, timeout: int) -> str:
+def resolve_fuckingfast_url(url: str, timeout: int, cookie: str | None = None) -> str:
     # Resolve a fuckingfast.co landing page URL to its direct download URL via HTMX /go
     match = FUCKINGFAST_RE.match(url)
     if not match:
@@ -384,15 +401,37 @@ def resolve_fuckingfast_url(url: str, timeout: int) -> str:
     page_url = f"https://fuckingfast.co/{file_id}"
     go_url = f"https://fuckingfast.co/f/{file_id}/go"
 
+    headers = {
+        "User-Agent": USER_AGENT,
+        "HX-Request": "true",
+        "HX-Current-URL": page_url,
+        "Referer": page_url,
+        "Origin": "https://fuckingfast.co",
+    }
+    if cookie:
+        headers["Cookie"] = cookie
+
+    if cffi_requests is not None:
+        resp = cffi_requests.post(
+            go_url,
+            headers={k: v for k, v in headers.items() if k != "User-Agent"},
+            timeout=timeout,
+            impersonate="chrome",
+            allow_redirects=False,
+        )
+        target = resp.headers.get("hx-redirect", "").strip()
+        if target:
+            return target
+        raise RuntimeError(
+            f"Missing Hx-Redirect header from {go_url} (HTTP {resp.status_code})"
+        )
+
     cmd = [
         CURL, "-sS", "-i", "-X", "POST", go_url,
         "--connect-timeout", str(timeout),
-        "-H", f"User-Agent: {USER_AGENT}",
-        "-H", "HX-Request: true",
-        "-H", f"HX-Current-URL: {page_url}",
-        "-H", f"Referer: {page_url}",
-        "-H", "Origin: https://fuckingfast.co",
     ]
+    for k, v in headers.items():
+        cmd.extend(["-H", f"{k}: {v}"])
     res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode != 0:
         raise RuntimeError(f"curl resolve failed (exit {res.returncode}): {res.stderr.strip()}")
@@ -405,6 +444,103 @@ def resolve_fuckingfast_url(url: str, timeout: int) -> str:
 
     first_line = res.stdout.splitlines()[0] if res.stdout.splitlines() else "empty response"
     raise RuntimeError(f"Missing Hx-Redirect header from {go_url} ({first_line})")
+
+
+def _download_with_cffi(
+    url: str,
+    direct_url: str,
+    suggested_name: str,
+    output_dir: Path,
+    part_path: Path,
+    initial_bytes: int,
+    timeout: int,
+    overwrite: bool,
+    effective_referer: str | None,
+    cookie: str | None,
+    tracker: ProgressTracker | None,
+) -> tuple[str, str]:
+    headers = {
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if effective_referer:
+        headers["Referer"] = effective_referer
+    if cookie:
+        headers["Cookie"] = cookie
+    if initial_bytes > 0:
+        headers["Range"] = f"bytes={initial_bytes}-"
+
+    if tracker:
+        tracker.start_item(url, suggested_name, part_path, None, initial_bytes)
+    try:
+        resp = cffi_requests.get(
+            direct_url,
+            headers=headers,
+            timeout=timeout,
+            impersonate="chrome",
+            stream=True,
+            allow_redirects=True,
+        )
+        try:
+            status_code = resp.status_code
+            if status_code == 416 and part_path.exists():
+                part_path.unlink()
+                raise RuntimeError("HTTP 416 (retrying from 0)")
+            if status_code >= 400 or status_code == 0:
+                if part_path.exists():
+                    part_path.unlink()
+                msg = f"HTTP {status_code}"
+                if status_code in {400, 401, 403, 404, 410}:
+                    return ("FAIL", f"{url} -> {msg}")
+                raise RuntimeError(msg)
+
+            content_type = resp.headers.get("content-type", "")
+            if "text/html" in content_type.lower():
+                if part_path.exists():
+                    part_path.unlink()
+                return ("FAIL", f"{url} -> got HTML ({content_type}) instead of file")
+
+            total_bytes: int | None = None
+            content_range = resp.headers.get("content-range", "")
+            cr_match = re.search(r"/(\d+)\s*$", content_range)
+            if cr_match:
+                total_bytes = int(cr_match.group(1))
+            elif resp.headers.get("content-length", "").isdigit():
+                cl = int(resp.headers["content-length"])
+                total_bytes = (initial_bytes + cl) if status_code == 206 else cl
+            if tracker:
+                tracker.set_total(url, total_bytes)
+
+            cd_header = resp.headers.get("content-disposition", "")
+            final_name = (
+                filename_from_headers(f"Content-Disposition: {cd_header}")
+                if cd_header
+                else None
+            ) or suggested_name
+            dest_path = output_dir / final_name
+            if dest_path.exists() and not overwrite:
+                if part_path.exists():
+                    part_path.unlink()
+                return ("SKIP", f"{final_name} (already exists)")
+
+            mode = "ab" if status_code == 206 and initial_bytes > 0 else "wb"
+            with open(part_path, mode) as f:
+                for chunk in resp.iter_content(chunk_size=64 * 1024):
+                    if tracker and tracker.stopping:
+                        raise RuntimeError("cancelled")
+                    if chunk:
+                        f.write(chunk)
+
+            os.replace(part_path, dest_path)
+            size = dest_path.stat().st_size
+            if tracker:
+                tracker.add_bytes(size)
+            return ("OK", f"{final_name} ({format_size(size)})")
+        finally:
+            resp.close()
+    finally:
+        if tracker:
+            tracker.end_item(url)
 
 
 def download_one(
@@ -430,11 +566,26 @@ def download_one(
         if tracker and tracker.stopping:
             return ("FAIL", f"{url} -> cancelled")
         try:
-            direct_url = resolve_fuckingfast_url(url, timeout) if is_ff else url
+            direct_url = resolve_fuckingfast_url(url, timeout, cookie) if is_ff else url
             part_path = output_dir / f"{suggested_name}.part"
             if overwrite and attempt == 1 and part_path.exists():
                 part_path.unlink()
             initial_bytes = part_path.stat().st_size if part_path.exists() else 0
+
+            if cffi_requests is not None:
+                return _download_with_cffi(
+                    url,
+                    direct_url,
+                    suggested_name,
+                    output_dir,
+                    part_path,
+                    initial_bytes,
+                    timeout,
+                    overwrite,
+                    effective_referer,
+                    cookie,
+                    tracker,
+                )
 
             with tempfile.NamedTemporaryFile(
                 prefix="dl_hdr_", suffix=".txt", delete=False
@@ -533,7 +684,7 @@ def run_downloads(args: argparse.Namespace) -> int:
         return 0
 
     args.output.mkdir(parents=True, exist_ok=True)
-    print(f"\nDownloading {len(urls)} URL(s) to '{args.output.resolve()}' ({args.workers} workers)...\n")
+    print(f"\nDownloading {len(urls)} URL(s) to '{args.output.resolve()}' ({args.workers} workers)...")
     print("Press Ctrl+C to stop. Partial downloads resume next run.\n")
 
     tracker = ProgressTracker(len(urls))
