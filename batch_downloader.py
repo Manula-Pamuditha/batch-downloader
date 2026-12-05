@@ -28,13 +28,14 @@ USER_AGENT = (
 )
 CURL = "curl.exe" if os.name == "nt" else "curl"
 INVALID_WIN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+CURL_BIN = shutil.which("curl.exe") or shutil.which("curl")
 FUCKINGFAST_RE = re.compile(
     r"^https?://(?:www\.)?fuckingfast\.co/(?:f/)?([A-Za-z0-9]+)(?:/go)?(?:#.*)?$"
 )
 
 # Concurrency limits (hosts often throttle many parallel connections)
-DEFAULT_WORKERS = 2
-MAX_WORKERS = 3
+DEFAULT_WORKERS = 4
+MAX_WORKERS = 16
 
 # Use fancy block characters when the console can show them, plain ASCII otherwise
 try:
@@ -475,7 +476,7 @@ def resolve_fuckingfast_url(url: str, timeout: int, cookie: str | None = None) -
         )
 
     cmd = [
-        CURL,
+        CURL_BIN or "curl",
         "-sS",
         "-i",
         "-X",
@@ -653,7 +654,7 @@ def download_one(
 
             try:
                 cmd = [
-                    CURL,
+                    CURL_BIN or "curl",
                     "-sS",
                     "-L",
                     "-C",
