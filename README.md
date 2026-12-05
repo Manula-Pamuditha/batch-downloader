@@ -11,3 +11,6 @@ how to use it:
 python batch_downloader.py -w 8
 ```
 4. wait for the downloads to finish!
+
+currently, it only works on Windows right now, and only on F---Fast filehosters.
+linux/macOS support will be added soon, alongside with other filehosters! OwO
